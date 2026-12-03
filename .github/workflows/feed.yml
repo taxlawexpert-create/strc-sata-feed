@@ -1,0 +1,52 @@
+name: Market data feed
+
+# Reads every market source once and publishes the result as feed.json on the "feed" branch,
+# which holds one commit with that one file. A source that fails keeps its last good value.
+# A daily check fails, and so sends a notification, when a source has not been read
+# successfully within its limit: early notice that a source changed its format.
+
+on:
+  schedule:
+    # Every 30 minutes around the US session on weekdays, every three hours otherwise.
+    - cron: "7,37 13-21 * * 1-5"
+    - cron: "17 */3 * * *"
+    # Daily source check, after the US close.
+    - cron: "47 22 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: market-data-feed
+  cancel-in-progress: false
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Fetch the last published feed
+        run: git fetch --depth=1 origin feed 2>/dev/null && git show FETCH_HEAD:feed.json > feed.json || echo "No earlier feed."
+      - name: Read the sources
+        run: node scripts/fetch-feed.js --out feed.json --previous feed.json
+      - name: Publish to the feed branch
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/publish"
+          cp feed.json "$RUNNER_TEMP/publish/feed.json"
+          cd "$RUNNER_TEMP/publish"
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add feed.json
+          git commit -qm "Market data feed $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -qf "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/feed
+      - name: Report sources that have stopped working
+        if: github.event.schedule == '47 22 * * *' || github.event_name == 'workflow_dispatch'
+        run: node scripts/fetch-feed.js --check feed.json
